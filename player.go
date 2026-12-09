@@ -125,6 +125,9 @@ func (p *Player) pollSeek(ctx context.Context) {
 // ============================================================================
 
 func (p *Player) setProp(iface, name string, value dbus.Variant) {
+	if p.Instance == nil || p.Instance.props == nil {
+		return
+	}
 	if err := p.Instance.props.Set(iface, name, value); err != nil {
 		log.Printf("Setting %s %s failed: %+v\n", iface, name, errors.WithStack(err))
 	}
@@ -182,7 +185,7 @@ func (s *Status) Update(p *Player) *dbus.Error {
 
 	// Volume
 	newVolume := math.Max(0, float64(status.Volume)/100.0)
-	if math.Abs(newVolume-s.Volume) >= 0.5 {
+	if math.Abs(newVolume-s.Volume) >= 0.005 {
 		s.Volume = newVolume
 		go p.setProp("org.mpris.MediaPlayer2.Player", "Volume", dbus.MakeVariant(newVolume))
 	}
@@ -254,13 +257,15 @@ func (p *Player) OnLoopStatus(c *prop.Change) *dbus.Error {
 // OnVolume handles volume changes.
 func (p *Player) OnVolume(c *prop.Change) *dbus.Error {
 	val := int(math.Round(c.Value.(float64) * 100))
+	if val < 0 {
+		val = 0
+	} else if val > 100 {
+		val = 100
+	}
 	log.Printf("Volume changed to %v\n", val)
 	p.status.mu.Lock()
 	defer p.status.mu.Unlock()
-	p.status.Volume = c.Value.(float64)
-	if val < 0 {
-		val = 0
-	}
+	p.status.Volume = float64(val) / 100.0
 	return p.transformErr(p.mpd.SetVolume(val))
 }
 
