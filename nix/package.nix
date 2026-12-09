@@ -13,4 +13,9 @@ buildGoModule (attrs: {
     mkdir -p $out/etc/xdg/autostart
     substitute mpd-mpris.desktop $out/etc/xdg/autostart/mpd-mpris.desktop
   '';
+
+  meta = {
+    description = "A MPRIS interface for mpd";
+    mainProgram = "mpd-mpris";
+  };
 })
