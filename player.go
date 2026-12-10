@@ -26,6 +26,9 @@ type Player struct {
 
 	status Status
 	props  map[string]*prop.Prop
+
+	onSetProp func(iface, name string, value dbus.Variant)
+	onSeeked  func(pos TimeInUs)
 }
 
 // TrackID is the Unique track identifier.
@@ -125,6 +128,10 @@ func (p *Player) pollSeek(ctx context.Context) {
 // ============================================================================
 
 func (p *Player) setProp(iface, name string, value dbus.Variant) {
+	if p.onSetProp != nil {
+		p.onSetProp(iface, name, value)
+		return
+	}
 	if p.Instance == nil || p.Instance.props == nil {
 		return
 	}
@@ -178,7 +185,8 @@ func (s *Status) Update(p *Player) *dbus.Error {
 	if err != nil {
 		return p.transformErr(err)
 	}
-	if !song.SameAs(&s.CurrentSong) {
+	songChanged := !song.SameAs(&s.CurrentSong)
+	if songChanged {
 		s.CurrentSong = song
 		go p.setProp("org.mpris.MediaPlayer2.Player", "Metadata", dbus.MakeVariant(MapFromSong(song)))
 	}
@@ -190,12 +198,15 @@ func (s *Status) Update(p *Player) *dbus.Error {
 		go p.setProp("org.mpris.MediaPlayer2.Player", "Volume", dbus.MakeVariant(newVolume))
 	}
 
-	if s.Seek != status.Seek {
-		if absDuration(s.Seek-status.Seek) > seekTriggerMinimum {
-			go p.Seeked(UsFromDuration(status.Seek))
-		} else {
-			go p.setProp("org.mpris.MediaPlayer2.Player", "Position", dbus.MakeVariant(UsFromDuration(status.Seek)))
-		}
+	if s.Seek != status.Seek || songChanged {
+		pos := UsFromDuration(status.Seek)
+		emitSeeked := absDuration(s.Seek-status.Seek) > seekTriggerMinimum || songChanged
+		go func() {
+			p.setProp("org.mpris.MediaPlayer2.Player", "Position", dbus.MakeVariant(pos))
+			if emitSeeked {
+				p.Seeked(pos)
+			}
+		}()
 		s.Seek = status.Seek
 	}
 	if s.Seekable != status.Seekable {
@@ -475,5 +486,12 @@ func (p *Player) SetPosition(o TrackID, x TimeInUs) *dbus.Error {
 
 // Emit the Seeked DBus signal.
 func (p *Player) Seeked(x TimeInUs) *dbus.Error {
+	if p.onSeeked != nil {
+		p.onSeeked(x)
+		return nil
+	}
+	if p.Instance == nil || p.dbus == nil {
+		return nil
+	}
 	return p.transformErr(p.dbus.Emit("/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player.Seeked", x))
 }
