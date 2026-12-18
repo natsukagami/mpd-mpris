@@ -68,7 +68,7 @@ in
                   "${cfg.package}/bin/mpd-mpris"
                   (strings.optionalString (opts.host != "") "-host ${opts.host}")
                   (strings.optionalString (opts.network != "") "-network ${opts.network}")
-                  (strings.optionalString (opts.passwordFile != "") "-pwd-file ${opts.network}")
+                  (strings.optionalString (opts.passwordFile != "") "-pwd-file ${opts.passwordFile}")
                   (strings.optionalString (opts.port != null) "-port ${opts.port}")
                   (if name == defaultInst then "-no-instance" else "-instance-name ${name}")
                 ];
