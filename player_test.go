@@ -9,7 +9,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/prop"
 	"github.com/natsukagami/mpd-mpris/mpd"
 )
@@ -19,6 +21,10 @@ type fakeMPD struct {
 	mu       sync.Mutex
 	volume   int
 	lastSetV int
+	state    string
+	elapsed  float64
+	songID   int
+	songFile string
 }
 
 func startFakeMPD(t *testing.T, initialVolume int) *fakeMPD {
@@ -27,7 +33,7 @@ func startFakeMPD(t *testing.T, initialVolume int) *fakeMPD {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	f := &fakeMPD{ln: ln, volume: initialVolume, lastSetV: -1}
+	f := &fakeMPD{ln: ln, volume: initialVolume, lastSetV: -1, state: "stop", songID: -1}
 	t.Cleanup(func() { _ = ln.Close() })
 
 	go func() {
@@ -52,10 +58,25 @@ func (f *fakeMPD) serve(conn net.Conn) {
 		case line == "status":
 			f.mu.Lock()
 			vol := f.volume
+			st := f.state
+			elapsed := f.elapsed
+			songID := f.songID
 			f.mu.Unlock()
-			_, _ = fmt.Fprintf(conn, "volume: %d\nrepeat: 0\nrandom: 0\nsingle: 0\nconsume: 0\nstate: stop\nOK\n", vol)
+			if songID >= 0 {
+				_, _ = fmt.Fprintf(conn, "volume: %d\nrepeat: 0\nrandom: 0\nsingle: 0\nconsume: 0\nstate: %s\nsongid: %d\nelapsed: %.3f\nduration: 180.000\nOK\n", vol, st, songID, elapsed)
+			} else {
+				_, _ = fmt.Fprintf(conn, "volume: %d\nrepeat: 0\nrandom: 0\nsingle: 0\nconsume: 0\nstate: %s\nOK\n", vol, st)
+			}
 		case line == "currentsong":
-			_, _ = conn.Write([]byte("OK\n"))
+			f.mu.Lock()
+			songID := f.songID
+			songFile := f.songFile
+			f.mu.Unlock()
+			if songID >= 0 {
+				_, _ = fmt.Fprintf(conn, "file: %s\nId: %d\nTime: 180\nOK\n", songFile, songID)
+			} else {
+				_, _ = conn.Write([]byte("OK\n"))
+			}
 		case line == "config":
 			_, _ = conn.Write([]byte("music_directory: /tmp\nOK\n"))
 		case strings.HasPrefix(line, "setvol "):
@@ -155,5 +176,84 @@ func TestOnVolumeClampsAbove100AndBelow0(t *testing.T) {
 	}
 	if math.Abs(p.status.Volume-0.0) > 1e-9 {
 		t.Fatalf("status.Volume = %v, want 0.0", p.status.Volume)
+	}
+}
+
+func TestStatusUpdateResetsPositionPropertyOnSongSwitch(t *testing.T) {
+	srv := startFakeMPD(t, 50)
+	srv.mu.Lock()
+	srv.state = "play"
+	srv.songID = 2
+	srv.songFile = "track2.flac"
+	srv.elapsed = 0
+	srv.mu.Unlock()
+
+	client, err := mpd.Dial("tcp", srv.ln.Addr().String())
+	if err != nil {
+		t.Fatalf("mpd.Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	var mu sync.Mutex
+	var events []string
+	var gotPos TimeInUs = -1
+	var gotSeeked TimeInUs = -1
+	done := make(chan struct{}, 4)
+
+	p := &Player{
+		Instance: &Instance{mpd: client},
+		status: Status{
+			PlaybackStatus: PlaybackStatusPlaying,
+			LoopStatus:     LoopStatusNone,
+			Volume:         0.50,
+			CurrentSong:    mpd.Song{ID: 1, File: mpd.File{Filepath: "track1.flac"}},
+			Seek:           45 * time.Second,
+			Seekable:       true,
+		},
+		onSetProp: func(_, name string, value dbus.Variant) {
+			if name != "Position" {
+				return
+			}
+			mu.Lock()
+			gotPos = value.Value().(TimeInUs)
+			events = append(events, "position")
+			mu.Unlock()
+			done <- struct{}{}
+		},
+		onSeeked: func(pos TimeInUs) {
+			mu.Lock()
+			gotSeeked = pos
+			events = append(events, "seeked")
+			mu.Unlock()
+			done <- struct{}{}
+		},
+	}
+
+	if derr := p.status.Update(p); derr != nil {
+		t.Fatalf("Update: %v", derr)
+	}
+
+	timeout := time.After(300 * time.Millisecond)
+	for received := 0; received < 2; {
+		select {
+		case <-done:
+			received++
+		case <-timeout:
+			mu.Lock()
+			defer mu.Unlock()
+			t.Fatalf("expected both Position update and Seeked signal on mid-song switch; got Position=%v Seeked=%v events=%v", gotPos, gotSeeked, events)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotPos != 0 {
+		t.Fatalf("Position = %v, want 0", gotPos)
+	}
+	if gotSeeked != 0 {
+		t.Fatalf("Seeked = %v, want 0", gotSeeked)
+	}
+	if len(events) != 2 || events[0] != "position" || events[1] != "seeked" {
+		t.Fatalf("events = %v, want [position seeked]", events)
 	}
 }
